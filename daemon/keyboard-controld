@@ -1,0 +1,891 @@
+#!/usr/bin/python3 -I
+"""Root helper for Keyboard Control.
+
+It is the only part of the project that runs as root, and it only does what
+needs root: write one file in /etc/keyd, talk to keyd, and read the keyboard's
+device nodes. It listens on a Unix socket that one user may open. Requests and
+replies are JSON objects, one per line:
+
+    {"id": 1, "do": "status"}   ->   {"id": 1, "ok": true, ...}
+
+A new configuration is always on trial first. If nobody says "keep" in time,
+the previous files come back, even if the app has crashed or the keyboard no
+longer works.
+"""
+import argparse
+import contextlib
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "0.1"
+VENDOR, PRODUCT = 0x258A, 0x002A
+DEVICE_ID = f"{VENDOR:04x}:{PRODUCT:04x}"
+OWN = "keyboard-control.conf"
+HEADER = "# Written by Keyboard Control"
+HELD = "#keyboard-control# "              # put before an id line we switched off
+SELF = "/usr/local/bin/keyboard-controld"
+LAUNCH = re.compile(re.escape(f"command({SELF} launch ") + r"[A-Za-z0-9_-]{1,40}\)")
+NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
+BACKUP = re.compile(r"\d{8}-\d{6}-\d{3}-[a-z]+")
+KEEP_BACKUPS = 30
+LEDS = {"numlock": 0, "capslock": 1, "scrolllock": 2}
+
+
+class Refused(Exception):
+    """A request we will not or cannot carry out; the text is for the user."""
+
+
+def read(path, default=""):
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def number(path, base=16):
+    try:
+        return int(read(path).strip().replace(" ", ""), base)
+    except ValueError:
+        return 0
+
+
+def ioctl_read(number, size):
+    return 2 << 30 | size << 16 | ord("E") << 8 | number
+
+
+def ids_of(text):
+    """The entries of every [ids] section, in order."""
+    found, inside = [], False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            inside = line == "[ids]"
+        elif inside and line and not line.startswith("#"):
+            found.append(line)
+    return found
+
+
+def names_keyboard(entry):
+    """Does this id line name our keyboard, for keyd's prefix match?"""
+    if entry.startswith("-"):
+        return False
+    entry = re.sub(r"^[mk]:", "", entry)
+    return bool(entry) and entry != "*" and \
+        (entry.startswith(DEVICE_ID) or DEVICE_ID.startswith(entry))
+
+
+def match_kind(text):
+    ids = ids_of(text)
+    for entry in ids:
+        if entry.startswith("-") and entry[1:] and DEVICE_ID.startswith(entry[1:]):
+            return ""
+        if names_keyboard(entry):
+            return "explicit"
+    return "wildcard" if "*" in ids else ""
+
+
+def hold_ids(text):
+    """Comment out the id lines that would compete with our own file."""
+    out, inside = [], False
+    for line in text.splitlines(keepends=True):
+        bare = line.strip()
+        if bare.startswith("[") and bare.endswith("]"):
+            inside = bare == "[ids]"
+        elif inside and not bare.startswith("#") and names_keyboard(bare):
+            line = HELD + line
+        out.append(line)
+    return "".join(out)
+
+
+def release_ids(text):
+    return "".join(line[len(HELD):] if line.startswith(HELD) else line
+                   for line in text.splitlines(keepends=True))
+
+
+class Devices:
+    """Finds the keyboard's nodes and reads their state."""
+
+    def __init__(self, sys_dir="/sys", dev_dir="/dev"):
+        self.sys, self.dev = sys_dir, dev_dir
+        self.open = {}
+
+    def nodes(self):
+        found = []
+        for path in sorted(glob.glob(f"{self.sys}/class/input/event*"),
+                           key=lambda p: int(p.rsplit("event", 1)[1])):
+            d = path + "/device"
+            if (number(d + "/id/vendor"), number(d + "/id/product")) != (VENDOR, PRODUCT):
+                continue
+            rel = number(d + "/capabilities/rel")
+            found.append({
+                "node": "/dev/input/" + os.path.basename(path),
+                "name": read(d + "/name").rstrip("\n"),
+                "kind": "mouse" if rel & 3 == 3 else
+                        "keyboard" if number(d + "/capabilities/led") else "extra",
+                "input": os.path.basename(os.path.realpath(d)),
+                "off": read(d + "/inhibited").strip() == "1"})
+        for path in sorted(glob.glob(f"{self.sys}/class/hidraw/hidraw*"),
+                           key=lambda p: int(p.rsplit("hidraw", 1)[1])):
+            if f"HID_ID=0003:{VENDOR:08X}:{PRODUCT:08X}" not in read(path + "/device/uevent"):
+                continue
+            iface = os.path.dirname(os.path.realpath(path + "/device"))
+            found.append({"node": "/dev/" + os.path.basename(path), "kind": "hidraw",
+                          "name": "interface " +
+                                  (read(iface + "/bInterfaceNumber").strip().lstrip("0") or "0"),
+                          "input": "", "off": False})
+        return found
+
+    def path(self, node):
+        return self.dev + node[len("/dev"):]
+
+    def leds(self):
+        """{light: on}. sysfs needs no root, but only exists with input_leds."""
+        out = {}
+        for node in self.nodes():
+            if node["kind"] != "keyboard":
+                continue
+            for name in LEDS:
+                f = f"{self.sys}/class/input/{node['input']}/{node['input']}::{name}/brightness"
+                if os.path.exists(f):
+                    out[name] = out.get(name, False) or read(f).strip() not in ("", "0")
+            if not out:
+                with contextlib.suppress(OSError):
+                    fd = os.open(self.path(node["node"]), os.O_RDONLY | os.O_NONBLOCK)
+                    try:
+                        bits = bytearray(2)
+                        fcntl.ioctl(fd, ioctl_read(0x19, 2), bits)
+                    finally:
+                        os.close(fd)
+                    out = {name: bool(bits[0] >> bit & 1) for name, bit in LEDS.items()}
+        return out
+
+    def set_led(self, name, on):
+        """A grabbed keyboard ignores us, but keyd passes on what its virtual
+        keyboard is told, so tell both."""
+        event = struct.pack("llHHi", 0, 0, 0x11, LEDS[name], int(on)) + \
+            struct.pack("llHHi", 0, 0, 0, 0, 0)
+        wrote = False
+        for path in glob.glob(f"{self.sys}/class/input/event*"):
+            d = path + "/device"
+            vendor = number(d + "/id/vendor")
+            ours = (vendor, number(d + "/id/product")) == (VENDOR, PRODUCT)
+            if (ours or vendor == 0x0FAC) and number(d + "/capabilities/led"):
+                with contextlib.suppress(OSError):
+                    fd = os.open(f"{self.dev}/input/{os.path.basename(path)}", os.O_WRONLY)
+                    try:
+                        os.write(fd, event)
+                        wrote = True
+                    finally:
+                        os.close(fd)
+        if not wrote:
+            raise Refused("No keyboard light could be reached.")
+
+    def set_mouse(self, off):
+        """The kernel can switch one input device off without anyone grabbing it."""
+        changed = 0
+        for node in self.nodes():
+            if node["kind"] == "mouse":
+                f = f"{self.sys}/class/input/{node['input']}/inhibited"
+                if not os.path.exists(f):
+                    raise Refused("This kernel cannot switch input devices off.")
+                if node["off"] != off:
+                    with open(f, "w") as out:
+                        out.write("1" if off else "0")
+                changed += 1
+        return changed
+
+    # -- live keys -----------------------------------------------------------
+    def watch(self):
+        """Open every node. hidraw tells us at once that something happened."""
+        self.unwatch()
+        for node in self.nodes():
+            with contextlib.suppress(OSError):
+                self.open[node["node"]] = os.open(
+                    self.path(node["node"]), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+
+    def unwatch(self):
+        for fd in self.open.values():
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        self.open = {}
+
+    def raw_fds(self):
+        return [fd for node, fd in self.open.items() if "hidraw" in node]
+
+    def raw_reports(self):
+        """[(node, hex)], or None once a node has gone away."""
+        out = []
+        for node, fd in self.open.items():
+            if "hidraw" not in node:
+                continue
+            for _ in range(32):
+                try:
+                    data = os.read(fd, 256)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    return None
+                if not data:
+                    break
+                out.append([node, data.hex(" ")])
+        return out
+
+    def down(self):
+        """[(code, node)] of keys held now. EVIOCGKEY works even while keyd
+        has the device to itself, which reading events does not."""
+        out = []
+        for node, fd in self.open.items():
+            if "hidraw" in node:
+                continue
+            bits = bytearray(96)
+            try:
+                fcntl.ioctl(fd, ioctl_read(0x18, len(bits)), bits)
+            except OSError:
+                return None
+            value = int.from_bytes(bits, "little")
+            while value:
+                low = value & -value
+                out.append([low.bit_length() - 1, node])
+                value ^= low
+        return out
+
+
+class Keyd:
+    def __init__(self, binary="keyd", systemctl="systemctl"):
+        self.binary, self.systemctl = binary, systemctl
+        self.can_check = None
+
+    def run(self, *command, timeout=15):
+        try:
+            done = subprocess.run(command, capture_output=True, text=True, errors="replace",
+                                  timeout=timeout, stdin=subprocess.DEVNULL)
+        except FileNotFoundError:
+            return 127, f"{command[0]} is not installed"
+        except subprocess.TimeoutExpired:
+            return 124, f"{' '.join(command[:2])} took too long"
+        output = re.sub(r"\x1b\[[0-9;]*m", "", done.stdout + done.stderr)
+        return done.returncode, output.strip()
+
+    def version(self):
+        code, output = self.run(self.binary, "--version")
+        return output.splitlines()[0] if code == 0 and output else ""
+
+    def service(self, action):
+        return self.run(self.systemctl, *action.split(), "keyd.service", timeout=30)
+
+    def active(self):
+        return self.service("is-active")[1].splitlines()[:1] == ["active"]
+
+    def enabled(self):
+        return self.service("is-enabled")[1].splitlines()[-1:] == ["enabled"]
+
+    def check(self, path):
+        """(result, output): True, False, or None if this keyd cannot check."""
+        if self.can_check is None:
+            self.can_check = "check" in self.run(self.binary, "--help")[1]
+        if not self.can_check:
+            return None, "This keyd has no 'check' command (it arrived in 2.6.0)."
+        code, output = self.run(self.binary, "check", path)
+        return code == 0, output
+
+    def reload(self):
+        return self.run(self.binary, "reload")
+
+    def bind(self, expressions):
+        return self.run(self.binary, "bind", *expressions)
+
+
+class Files:
+    """/etc/keyd, its backups, and what we remember between runs."""
+
+    def __init__(self, config, state):
+        self.config, self.state = config, state
+        self.backups = os.path.join(config, "backups")
+
+    def current(self):
+        """{name: text} for the plain files keyd may read."""
+        out = {}
+        with contextlib.suppress(FileNotFoundError):
+            for entry in sorted(os.scandir(self.config), key=lambda e: e.name):
+                if entry.is_file() and not entry.name.startswith(".") and \
+                        entry.stat().st_size <= 65536:
+                    out[entry.name] = read(entry.path)
+        return out
+
+    def confs(self):
+        return {n: t for n, t in self.current().items() if n.endswith(".conf")}
+
+    def write(self, name, data):
+        data = data.encode("utf-8", "surrogateescape") if isinstance(data, str) else data
+        path = os.path.join(self.config, name)
+        if os.path.islink(path):
+            raise Refused(f"{path} is a link, so I left it alone. Edit the file it "
+                          "points to, or replace the link with a normal file.")
+        fd, tmp = tempfile.mkstemp(prefix=".keyboard-control-", dir=self.config)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fchmod(f.fileno(), 0o644)
+                if os.path.exists(path):
+                    old = os.stat(path)
+                    os.fchmod(f.fileno(), old.st_mode & 0o777)
+                    os.fchown(f.fileno(), old.st_uid, old.st_gid)
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+            raise
+
+    def backup_names(self):
+        with contextlib.suppress(FileNotFoundError):
+            return sorted((n for n in os.listdir(self.backups) if BACKUP.fullmatch(n)),
+                          reverse=True)
+        return []
+
+    def backup(self, reason):
+        """Copy every file byte for byte. The first backup is never deleted."""
+        names = self.backup_names()
+        reason = reason if names else "original"
+        name = ""
+        while not name or os.path.exists(os.path.join(self.backups, name)):
+            time.sleep(0.001)
+            now = time.time()
+            name = time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + \
+                f"-{int(now % 1 * 1000):03d}-{reason}"
+        partial = os.path.join(self.backups, ".partial")
+        shutil.rmtree(partial, ignore_errors=True)
+        os.makedirs(partial, 0o755)
+        for file in self.current():
+            source = os.path.join(self.config, file)
+            shutil.copy2(source, os.path.join(partial, file))
+            old = os.stat(source)
+            os.chown(os.path.join(partial, file), old.st_uid, old.st_gid)
+        os.rename(partial, os.path.join(self.backups, name))
+        old = [n for n in self.backup_names() if not n.endswith("-original")]
+        for extra in old[KEEP_BACKUPS:]:
+            shutil.rmtree(os.path.join(self.backups, extra), ignore_errors=True)
+        return name
+
+    def saved(self, name):
+        if not BACKUP.fullmatch(name) or name not in self.backup_names():
+            raise Refused("There is no such backup.")
+        folder = os.path.join(self.backups, name)
+        out = {}
+        for entry in os.scandir(folder):
+            with open(entry.path, "rb") as f:
+                out[entry.name] = f.read()
+        return out
+
+    def restore(self, name):
+        """Put a backup back, so that keyd sees exactly what it saw then."""
+        saved = self.saved(name)
+        for file in self.confs():
+            if file not in saved:
+                os.unlink(os.path.join(self.config, file))
+        for file, data in saved.items():
+            path = os.path.join(self.config, file)
+            try:
+                with open(path, "rb") as f:
+                    if f.read() == data:
+                        continue
+            except OSError:
+                pass
+            self.write(file, data)
+
+    # -- state ---------------------------------------------------------------
+    def remember(self, **values):
+        data = {**self.memory(), **values}
+        os.makedirs(self.state, 0o755, exist_ok=True)
+        tmp = os.path.join(self.state, "state.tmp")
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, os.path.join(self.state, "state.json"))
+
+    def memory(self):
+        try:
+            data = json.loads(read(os.path.join(self.state, "state.json"), "{}"))
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            return {}
+
+
+class Peer:
+    def __init__(self, sock, uid, pid):
+        self.sock, self.uid, self.pid = sock, uid, pid
+        self.inbox = self.outbox = b""
+        self.watching = self.bound = False
+
+
+class Helper:
+    def __init__(self, files, keyd, devices, uid=0, log=None):
+        self.files, self.keyd, self.devices = files, keyd, devices
+        self.uid = uid
+        self.log = log or (lambda text: print(text, flush=True))
+        self.peers = {}
+        self.deadline = None              # when the trial ends
+        self.keys = None                  # last key state sent
+        self.next_scan = 0
+        if self.files.memory().get("trial"):
+            self.log("a trial was interrupted; putting the previous files back")
+            self.revert()
+
+    # -- requests ------------------------------------------------------------
+    def do_status(self, _peer, _request):
+        texts = self.files.current()
+        memory = self.files.memory()
+        return {
+            "version": VERSION,
+            "keyd": {"version": self.keyd.version(), "active": self.keyd.active(),
+                     "enabled": self.keyd.enabled()},
+            "files": [{"name": n, "text": t, "match": match_kind(t) if n.endswith(".conf") else "",
+                       "held": HELD in t} for n, t in texts.items()],
+            "devices": self.devices.nodes(), "leds": self.devices.leds(),
+            "mouse_off": bool(memory.get("mouse_off")),
+            "trial": self.left(), "backups": self.files.backup_names()}
+
+    def do_backup_text(self, _peer, request):
+        saved = self.files.saved(str(request.get("name")))
+        return {"files": {n: d.decode("utf-8", "replace") for n, d in saved.items()}}
+
+    def check_text(self, text):
+        """Everything that must be true before a file may reach keyd."""
+        if not isinstance(text, str) or not text.startswith(HEADER):
+            raise Refused("Not a Keyboard Control configuration.")
+        if len(text.encode()) > 60000 or text.count("\n") > 4000 or "\0" in text or \
+                any(len(line.encode()) > 4000 for line in text.splitlines()):
+            raise Refused("The configuration is too large for keyd.")
+        self.check_commands(text.splitlines())
+        # next to the real files so that includes resolve; keyd only loads *.conf
+        fd, tmp = tempfile.mkstemp(prefix=".keyboard-control-", dir=self.files.config)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            result, output = self.keyd.check(tmp)
+        finally:
+            os.unlink(tmp)
+        return result, output.replace(tmp, OWN)
+
+    def check_commands(self, lines):
+        """keyd runs command() as root. Whoever can reach this socket must not
+        get root that way, so only our launcher and lines that root already put
+        in /etc/keyd are let through."""
+        known = {line.strip() for name, text in self.files.confs().items() if name != OWN
+                 for line in text.splitlines()}
+        for line in lines:
+            if line.strip() in known:
+                continue
+            if line.lstrip().startswith("include"):
+                raise Refused("'include' lines are not allowed here.")
+            if re.search(r"command\s*\(", LAUNCH.sub("", line)):
+                raise Refused("keyd would run this command as root, so it is not allowed: "
+                              f"{line.strip()}\nUse \"Open a program\" instead.")
+
+    def do_check(self, _peer, request):
+        result, output = self.check_text(request.get("text"))
+        return {"valid": result, "output": output}
+
+    def do_apply(self, _peer, request):
+        text = request.get("text")
+        result, output = self.check_text(text)
+        if result is False:
+            raise Refused("keyd rejected this configuration:\n" + output)
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        memory = self.files.memory()
+        known = digest in memory.get("kept", [])
+        base = memory.get("trial")
+        if not base and self.files.current().get(OWN) == text and self.keyd.active():
+            self.reload()
+            return {"trial": 0, "checked": bool(result)}
+
+        # work out every change before making the first one
+        changes = {}
+        for name, old in self.files.confs().items():
+            new = old if name == OWN else hold_ids(old)
+            if new != old:
+                if os.path.islink(os.path.join(self.files.config, name)):
+                    raise Refused(f"/etc/keyd/{name} names this keyboard too, but it is a link, "
+                                  f"so I left it alone. Remove the {DEVICE_ID} line yourself.")
+                changes[name] = new
+        changes[OWN] = text
+        backup = self.files.backup("apply")
+        seconds = min(max(int(request.get("trial") or 20), 10), 120)
+        self.files.remember(trial=base or backup, digest=digest)
+        try:
+            for name, new in changes.items():
+                self.files.write(name, new)
+            self.start_or_reload()
+        except (OSError, Refused) as error:
+            self.revert()
+            raise Refused(f"{error}\nThe previous configuration is back.") from error
+        self.log("applied " + ", ".join(changes))
+        if known:
+            self.keep()
+            return {"trial": 0, "checked": bool(result)}
+        self.deadline = time.monotonic() + seconds
+        self.broadcast({"event": "trial", "left": seconds})
+        return {"trial": seconds, "checked": bool(result)}
+
+    def reload(self):
+        code, output = self.keyd.reload()
+        if code:
+            raise Refused(f"keyd did not reload: {output}")
+        self.broadcast({"event": "changed"})
+
+    def start_or_reload(self):
+        if self.keyd.active():
+            self.reload()
+        else:
+            code, output = self.keyd.service("start")
+            if code:
+                raise Refused(f"keyd did not start: {output}")
+        time.sleep(0.3)                   # a file keyd cannot take ends it here
+        if not self.keyd.active():
+            raise Refused("keyd stopped after loading this configuration.")
+        self.broadcast({"event": "changed"})
+
+    def left(self):
+        return max(0, round(self.deadline - time.monotonic())) if self.deadline else 0
+
+    def keep(self):
+        memory = self.files.memory()
+        kept = [d for d in memory.get("kept", []) if d != memory.get("digest")]
+        self.files.remember(trial=None, digest=None, kept=(kept + [memory.get("digest")])[-200:])
+        self.deadline = None
+
+    def revert(self):
+        """Back to the files from before the trial. If keyd is not running
+        (somebody used the panic keys), it is left that way."""
+        base = self.files.memory().get("trial")
+        self.deadline = None
+        if base:
+            self.files.restore(base)
+            self.files.remember(trial=None, digest=None)
+            if self.keyd.active():
+                self.keyd.reload()
+            self.log(f"restored {base}")
+
+    def do_keep(self, _peer, _request):
+        if not self.files.memory().get("trial"):
+            raise Refused("There is nothing on trial. It may already have been undone.")
+        self.keep()
+        self.log("kept")
+        self.broadcast({"event": "trial", "left": 0, "result": "kept"})
+        return {}
+
+    def do_revert(self, _peer, _request):
+        self.revert()
+        self.broadcast({"event": "trial", "left": 0, "result": "reverted"})
+        self.broadcast({"event": "changed"})
+        return {}
+
+    def do_reset(self, _peer, _request):
+        """The panic button: our file goes, the user's own files come back."""
+        if self.files.memory().get("trial"):
+            self.revert()
+            self.broadcast({"event": "trial", "left": 0, "result": "reverted"})
+        texts = self.files.confs()
+        if OWN in texts or any(HELD in t for t in texts.values()):
+            self.files.backup("reset")
+            for name, text in texts.items():
+                if name == OWN:
+                    os.unlink(os.path.join(self.files.config, OWN))
+                elif HELD in text:
+                    self.files.write(name, release_ids(text))
+        active = self.keyd.active()
+        if active:
+            self.reload()
+        self.log("reset to the user's own configuration")
+        return {"active": active}
+
+    def do_restore(self, _peer, request):
+        name = str(request.get("name"))
+        self.files.saved(name)            # refuse before changing anything
+        if self.files.memory().get("trial"):
+            self.revert()
+            self.broadcast({"event": "trial", "left": 0, "result": "reverted"})
+        self.files.backup("restore")
+        self.files.restore(name)
+        self.log(f"restored {name}")
+        if self.keyd.active():
+            self.reload()
+        return {}
+
+    def do_keyd(self, _peer, request):
+        actions = {"start": "start", "stop": "stop", "restart": "restart",
+                   "disable": "disable --now", "enable": "enable --now"}
+        action = actions.get(request.get("action"))
+        if not action:
+            raise Refused("Unknown action.")
+        code, output = self.keyd.service(action)
+        if code:
+            raise Refused(output or f"systemctl {action} failed")
+        self.log(f"keyd: {action}")
+        self.broadcast({"event": "changed"})
+        return {"active": self.keyd.active()}
+
+    def do_bind(self, peer, request):
+        """Temporary mappings on top of the loaded files, for one application."""
+        expressions = request.get("set")
+        if not isinstance(expressions, list) or len(expressions) > 500 or not all(
+                isinstance(e, str) and 0 < len(e.encode()) < 500 and e.isprintable()
+                and not e.startswith("-") for e in expressions):
+            raise Refused("Bad mapping.")
+        self.check_commands(expressions)
+        if expressions == ["reset"]:
+            expressions = []
+        code, output = self.keyd.bind(["reset", *expressions])
+        peer.bound = bool(expressions)
+        if code:
+            self.keyd.bind(["reset"])
+            peer.bound = False
+            raise Refused(output or "keyd did not accept the mapping")
+        return {}
+
+    def do_watch(self, peer, request):
+        peer.watching = bool(request.get("on"))
+        if peer.watching:
+            self.log(f"process {peer.pid} started watching key presses")
+        self.update_watch()
+        self.keys = None
+        return {}
+
+    def update_watch(self):
+        if any(p.watching for p in self.peers.values()):
+            if not self.devices.open:
+                self.devices.watch()
+        else:
+            self.devices.unwatch()
+
+    def do_mouse(self, _peer, request):
+        off = bool(request.get("off"))
+        count = self.devices.set_mouse(off)
+        self.files.remember(mouse_off=off)
+        return {"changed": count}
+
+    def do_led(self, _peer, request):
+        if request.get("name") not in LEDS:
+            raise Refused("Unknown light.")
+        self.devices.set_led(request["name"], bool(request.get("on")))
+        return {}
+
+    def do_journal(self, _peer, request):
+        lines = min(max(int(request.get("lines") or 100), 1), 1000)
+        _code, output = self.keyd.run("journalctl", "-u", "keyd", "-u", "keyboard-control",
+                                      "-n", str(lines), "--no-pager", "-o", "short")
+        return {"text": output}
+
+    def do_launch(self, peer, request):
+        """Sent by keyd (as root) through 'keyboard-controld launch NAME'. The
+        user's own agent then starts the program."""
+        if peer.uid != 0:
+            raise Refused("Only keyd may do this.")
+        name = str(request.get("name"))
+        if not NAME.fullmatch(name):
+            raise Refused("Bad name.")
+        self.broadcast({"event": "launch", "name": name})
+        return {}
+
+    def handle(self, peer, line):
+        request = {}
+        try:
+            request = json.loads(line)
+            action = getattr(self, "do_" + str(request["do"]), None)
+            if not action:
+                raise Refused("Unknown request.")
+            reply = {"ok": True, **action(peer, request)}
+        except Refused as error:
+            reply = {"ok": False, "error": str(error)}
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            reply = {"ok": False, "error": f"Bad request: {error}"}
+        except (OSError, subprocess.SubprocessError) as error:
+            self.log(f"error: {error}")
+            reply = {"ok": False, "error": str(error)}
+        if isinstance(request, dict):
+            reply["id"] = request.get("id")
+        self.send(peer, reply)
+
+    # -- plumbing ------------------------------------------------------------
+    def send(self, peer, message):
+        peer.outbox += json.dumps(message).encode() + b"\n"
+        self.flush(peer)
+
+    def flush(self, peer):
+        try:
+            while peer.outbox:
+                peer.outbox = peer.outbox[peer.sock.send(peer.outbox):]
+        except BlockingIOError:
+            if len(peer.outbox) > 4_000_000:
+                self.drop(peer)
+        except OSError:
+            self.drop(peer)
+
+    def broadcast(self, message, only=lambda p: True):
+        for peer in list(self.peers.values()):
+            if only(peer):
+                self.send(peer, message)
+
+    def drop(self, peer):
+        if self.peers.pop(peer.sock.fileno(), None) is None:
+            return
+        peer.sock.close()
+        if peer.bound:                    # its per-application keys go with it
+            self.keyd.bind(["reset"])
+        self.update_watch()
+
+    def accept(self, server):
+        sock, _ = server.accept()
+        pid, uid, _gid = struct.unpack("3i", sock.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid not in (0, self.uid) or len(self.peers) > 20:
+            sock.close()
+            return
+        sock.setblocking(False)
+        self.peers[sock.fileno()] = Peer(sock, uid, pid)
+
+    def receive(self, peer):
+        try:
+            data = peer.sock.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        peer.inbox += data
+        if not data or len(peer.inbox) > 1_000_000:
+            return self.drop(peer)
+        *lines, peer.inbox = peer.inbox.split(b"\n")
+        for line in lines:
+            if line.strip():
+                self.handle(peer, line)
+
+    def show_keys(self):
+        raw, down = self.devices.raw_reports(), self.devices.down()
+        if raw is None or down is None:   # unplugged; the scan opens it again
+            self.devices.unwatch()
+            raw, down = [], []
+        if raw or down != self.keys:
+            self.keys = down
+            self.broadcast({"event": "keys", "down": down, "raw": raw}, lambda p: p.watching)
+
+    def tick(self, server):
+        now = time.monotonic()
+        if self.deadline and now >= self.deadline:
+            self.revert()
+            self.broadcast({"event": "trial", "left": 0, "result": "reverted"})
+            self.broadcast({"event": "changed"})
+        if now >= self.next_scan:         # plugged in again?
+            self.next_scan = now + 2
+            self.update_watch()
+            if self.files.memory().get("mouse_off"):
+                with contextlib.suppress(OSError, Refused):
+                    self.devices.set_mouse(True)
+        wait = min(self.next_scan - now, 1)
+        if self.deadline:
+            wait = min(wait, max(self.deadline - now, 0))
+        if self.devices.open:
+            wait = min(wait, 0.02)
+        readers = [server, *(p.sock for p in self.peers.values()), *self.devices.raw_fds()]
+        writers = [p.sock for p in self.peers.values() if p.outbox]
+        try:
+            ready, writable, _ = select.select(readers, writers, [], wait)
+        except (OSError, ValueError):     # a node disappeared under us
+            self.devices.unwatch()
+            return
+        for source in ready:
+            if source is server:
+                self.accept(server)
+            elif not isinstance(source, int) and source.fileno() in self.peers:
+                self.receive(self.peers[source.fileno()])
+        for sock in writable:
+            if sock.fileno() in self.peers:
+                self.flush(self.peers[sock.fileno()])
+        if self.devices.open:
+            self.show_keys()
+
+    def close(self):
+        """Leave nothing half done behind."""
+        self.revert()
+        if self.files.memory().get("mouse_off"):
+            with contextlib.suppress(OSError, Refused):
+                self.devices.set_mouse(False)
+        for peer in list(self.peers.values()):
+            self.drop(peer)
+        self.devices.unwatch()
+
+
+def listen(path, uid):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+    server = socket.socket(socket.AF_UNIX)
+    old = os.umask(0o177)
+    try:
+        server.bind(path)
+    finally:
+        os.umask(old)
+    os.chown(path, uid, -1)
+    server.listen(8)
+    return server
+
+
+def launch(path, name):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(5)
+        sock.connect(path)
+        sock.sendall(json.dumps({"do": "launch", "name": name}).encode() + b"\n")
+        sock.recv(4096)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--control-uid", type=int, default=0, help="the user allowed to connect")
+    parser.add_argument("--socket", default="/run/keyboard-control/control.sock")
+    parser.add_argument("--config-dir", default="/etc/keyd")
+    parser.add_argument("--state-dir", default="/var/lib/keyboard-control")
+    parser.add_argument("--keyd", default="keyd")
+    parser.add_argument("--systemctl", default="systemctl")
+    parser.add_argument("action", nargs="*", help="'reset' puts your own keyd files back, from "
+                        "any terminal; 'launch NAME' is used by keyd")
+    args = parser.parse_args(argv)
+    if len(args.action) == 2 and args.action[0] == "launch":
+        return launch(args.socket, args.action[1])
+    if args.action not in ([], ["reset"]):
+        parser.error("the actions are: reset, launch NAME")
+    if os.getuid():
+        parser.error("this needs root")
+    helper = Helper(Files(args.config_dir, args.state_dir), Keyd(args.keyd, args.systemctl),
+                    Devices(), args.control_uid)
+    if args.action:
+        helper.do_reset(None, {})
+        return 0
+    server = listen(args.socket, args.control_uid)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    print(f"keyboard-controld {VERSION} ready for uid {args.control_uid}", flush=True)
+    try:
+        while True:
+            helper.tick(server)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        helper.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

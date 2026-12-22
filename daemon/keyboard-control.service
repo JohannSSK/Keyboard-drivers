@@ -1,0 +1,20 @@
+[Unit]
+Description=Keyboard Control root helper
+After=keyd.service
+
+[Service]
+ExecStart=/usr/local/bin/keyboard-controld --control-uid=@UID@
+RuntimeDirectory=keyboard-control
+StateDirectory=keyboard-control
+Restart=on-failure
+RestartSec=2
+# It can write its own state, /etc/keyd and /sys/class/input, and nothing else.
+ProtectSystem=strict
+ReadWritePaths=/etc/keyd
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
