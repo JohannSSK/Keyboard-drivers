@@ -54,6 +54,24 @@ sh ~/Keyboard-drivers/install.sh --hyprland; systemctl status keyboard-control -
 sudo diff -r -x backups /etc/keyd ~/keyd-before; and echo "back as before"
 ```
 
+### Your Scroll Lock layer
+
+Do this three times: before step 4, while a profile is in use, and after a reset.
+
+1. Tap Scroll Lock, press F4: mute. Press F7: play or pause.
+2. Tap Scroll Lock again, press F4: a normal F4.
+
+With a profile in use, these must also hold:
+
+```sh
+sudo cmp /etc/keyd/default.conf ~/keyd-before/default.conf; and echo "default.conf untouched"
+sudo grep -A 40 scrolllock /etc/keyd/keyboard-control.conf
+```
+
+* Expect "default.conf untouched", and your three sections in the second output.
+* "Review and try" must not say that Scroll Lock or an F key is replaced, unless you mapped it.
+* If the layer is missing: click Undo or Reset my keys, and send the second output.
+
 ## 5. Undo when the app is gone
 
 Try again for 20 seconds, and at once run `pkill -f gui/keyboard-control`. After 20 seconds
@@ -106,13 +124,51 @@ systemctl is-active shanwan-ffd
 
 ## 12. Lighting, reading only
 
+This checks whether report 10 is your lighting. Nothing is written.
+
 ```sh
-sudo python3 ~/Keyboard-drivers/tools/probe_feature.py --log ~/probe.log
+sudo python3 ~/Keyboard-drivers/tools/set_lighting.py record first
 ```
 
-* Expect a descriptor, then either "Not a layout we know" or the bytes of reports 10 and 9.
-  Nothing changes on the keyboard.
-* If keys misbehave afterwards, replug it. **Send `~/probe.log` before trying `--write`.**
+Now change the brightness, and only that, with the keyboard's own Fn keys. Then:
+
+```sh
+sudo python3 ~/Keyboard-drivers/tools/set_lighting.py record second; sudo python3 ~/Keyboard-drivers/tools/set_lighting.py list
+```
+
+* Expect the two lines to differ in "brightness" only. Do the same for the speed and the effect
+  (`third`, `fourth`, …) and note which key you pressed for each.
+* The app's Lighting page, "Read now", shows the same numbers.
+* If nothing changes, or another number does, the report is not what we think. **Stop here**
+  and send the output.
+* If keys misbehave, unplug the keyboard, wait ten seconds and plug it in.
+
+## 13. Lighting, writing (experimental, optional)
+
+**It can break the keyboard for good. Skip it if you need this keyboard.** Nothing else in the
+app depends on it. Do it only if step 12 matched for brightness, speed and effect, and have
+another keyboard at hand.
+
+```sh
+sudo python3 ~/Keyboard-drivers/tools/set_lighting.py test --i-accept-the-risk
+```
+
+* It sends back what the keyboard already has. Expect **no visible change**. Type `WRITE`,
+  look, type some letters, then `y`. Expect "Done."
+* Anything else: do not run it again. Unplug, wait ten seconds, plug in, use the Fn keys.
+
+Only if that was fine:
+
+```sh
+sudo python3 ~/Keyboard-drivers/tools/set_lighting.py apply first --i-accept-the-risk
+```
+
+* Expect the first lighting. Do **not** answer: after 20 seconds the old one must come back.
+* Run it again and answer `y`: it stays. To go back:
+
+```sh
+sudo python3 ~/Keyboard-drivers/tools/set_lighting.py restore --i-accept-the-risk
+```
 
 ## Undo everything
 

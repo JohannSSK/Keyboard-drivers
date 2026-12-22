@@ -41,6 +41,8 @@ LAUNCH = re.compile(re.escape(f"command({SELF} launch ") + r"[A-Za-z0-9_-]{1,40}
 NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
 BACKUP = re.compile(r"\d{8}-\d{6}-\d{3}-[a-z]+")
 KEEP_BACKUPS = 30
+# Feature reports of the 258a:002a boards whose lighting is known: {report: bytes}.
+LIGHTING_SIZES = {10: 41, 9: 504}
 LEDS = {"numlock": 0, "capslock": 1, "scrolllock": 2}
 
 
@@ -114,6 +116,35 @@ def hold_ids(text):
 def release_ids(text):
     return "".join(line[len(HELD):] if line.startswith(HELD) else line
                    for line in text.splitlines(keepends=True))
+
+
+def features(descriptor):
+    """{report id: bytes} of the feature reports in a HID report descriptor."""
+    found, stack = {}, []
+    size = count = report = 0
+    i = 0
+    while i < len(descriptor):
+        prefix = descriptor[i]
+        if prefix == 0xFE:                          # long item
+            i += 3 + (descriptor[i + 1] if i + 1 < len(descriptor) else 0)
+            continue
+        length = (0, 1, 2, 4)[prefix & 3]
+        value = int.from_bytes(descriptor[i + 1:i + 1 + length], "little")
+        tag = prefix & 0xFC
+        if tag == 0x74:
+            size = value
+        elif tag == 0x94:
+            count = value
+        elif tag == 0x84:
+            report = value
+        elif tag == 0xA4:
+            stack.append((size, count, report))
+        elif tag == 0xB4 and stack:
+            size, count, report = stack.pop()
+        elif tag == 0xB0:
+            found[report] = found.get(report, 0) + size * count
+        i += 1 + length
+    return {n: (bits + 7) // 8 for n, bits in found.items()}
 
 
 class Devices:
@@ -193,6 +224,29 @@ class Devices:
                         os.close(fd)
         if not wrote:
             raise Refused("No keyboard light could be reached.")
+
+    def lighting(self):
+        """Read report 10. There is no code here that writes it."""
+        for node in self.nodes():
+            if node["kind"] != "hidraw":
+                continue
+            try:
+                with open(f"{self.sys}/class/hidraw/{os.path.basename(node['node'])}"
+                          "/device/report_descriptor", "rb") as f:
+                    descriptor = f.read()
+            except OSError:
+                continue
+            if LIGHTING_SIZES.items() <= features(descriptor).items():
+                fd = os.open(self.path(node["node"]), os.O_WRONLY)
+                try:
+                    data = bytearray(42)
+                    data[0] = 10
+                    fcntl.ioctl(fd, 3 << 30 | len(data) << 16 | ord("H") << 8 | 7, data)
+                finally:
+                    os.close(fd)
+                return bytes(data)
+        raise Refused("This keyboard does not describe its lighting the way the known ones do, "
+                      "so it was not asked.")
 
     def set_mouse(self, off):
         """The kernel can switch one input device off without anyone grabbing it."""
@@ -685,6 +739,9 @@ class Helper:
             raise Refused("Unknown light.")
         self.devices.set_led(request["name"], bool(request.get("on")))
         return {}
+
+    def do_lighting(self, _peer, _request):
+        return {"report": self.devices.lighting().hex(" ")}
 
     def do_journal(self, _peer, request):
         lines = min(max(int(request.get("lines") or 100), 1), 1000)

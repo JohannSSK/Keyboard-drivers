@@ -84,20 +84,56 @@ them too, which Wayland otherwise prevents. The helper logs each time watching s
 (`journalctl -u keyboard-control`). If you do not want this, use `--no-helper`, or stop
 `keyboard-control.service` when you are done; your keys keep working without it.
 
+## Your `default.conf` and the Scroll Lock media layer
+
+The app never edits a `default.conf` that has `[ids] *`. While a profile is in use, keyd reads
+the app's file for this keyboard and `default.conf` for every other one. The app's file starts
+as a copy of your mappings, so tapping Scroll Lock still switches F1 to F12 to media keys.
+
+* A profile can use your layers: "Switch to a layer" offers `media`.
+* Keys a profile gives to a layer called `media` are added to yours.
+* If a profile maps a key that your file also maps, the profile wins while it is in use, and
+  "Review and try" names those keys first. Leave Scroll Lock alone and your layer is untouched.
+* The copy is made when you review a profile. After editing `default.conf`, try the profile
+  again to pick up the change.
+
 ## Lighting and onboard memory
 
-Not supported yet. Other keyboards with the same USB id use report 10 for effect, speed and
-brightness, but the id is shared by many different boards, and wrong reports have permanently
-broken some with this chip. **Do not use OpenRGB or tools for other models on it.**
+**The app only reads the lighting. Changing it is not supported.** There is a separate,
+experimental tool for that, which has never been used on this keyboard. The keyboard's own Fn
+keys change the lighting with no risk.
+
+What is known (probe of 2026-12-22, reading only):
+
+| Feature report | Bytes | |
+|---|---|---|
+| 5 | 5 | starts the firmware updater, which can erase the chip. **Never sent, never read** |
+| 9 | 504 | key map, one entry of 4 bytes per key. Read by the probe, never written |
+| 10 | 41 | lighting. Yours answered `0a 09 07 00 02`, then zeros |
+| 11, 12 | 126, 1920 | not understood. Never touched |
+
+The sizes match three keyboards whose lighting is known: HATOR Starfall, Fantech MK853 and
+HP GK400F. The values fit the Starfall best: effect 9 (fixed colours from a key map), map 7,
+speed 0, brightness 2 of 5. That is a comparison, not a proof. The app shows them under
+Lighting when you press "Read now".
+
+**Policy for writing**
+
+* A wrong report has permanently broken other keyboards with this chip. Replugging does not
+  repair that. **Do not use OpenRGB or tools for other models on this one.**
+* The app and the root helper contain no code that writes lighting. Nothing writes at startup.
+* `tools/set_lighting.py` can only put back a whole report 10 that was recorded from this
+  keyboard. You cannot give it values. It needs root, a terminal, `--i-accept-the-risk` and a
+  typed word.
+* It refuses until two different states are recorded, which shows that this report really is
+  the lighting, and until sending back the present state has gone well.
+* It saves the present state first and reads back what it wrote. Without your "y" within 20
+  seconds it sends the old state back. `restore` does the same later.
+* These limits make damage unlikely. They cannot rule it out.
 
 ```sh
-sudo python3 ~/Keyboard-drivers/tools/probe_feature.py
+python3 ~/Keyboard-drivers/tools/set_lighting.py --help
 ```
-
-only reads two reports, and refuses if the keyboard describes itself differently from the
-known boards. With `--write` it also tries the brightness byte, one step at a time, asking
-after each and restoring the original. Read its `--help` first: that step has a small risk
-of damage that replugging does not undo.
 
 Storing macros or profiles in the keyboard is not supported: no safe way is known for yours.
 
@@ -118,13 +154,15 @@ Storing macros or profiles in the keyboard is not supported: no safe way is know
 
 | | |
 |---|---|
-| Real keyd 2.6.0 and 2.5.0 with an emulated `258a:002a` keyboard, in a Linux 6.12 virtual machine (`tests/vm_test.py`) | trial, undo, crash and panic recovery, backups, id handling, layers, combinations, macros, media keys, window keys, launcher, live view, lights, mouse switch, replug, the probe |
+| Real keyd 2.6.0 and 2.5.0 with an emulated `258a:002a` keyboard, in a Linux 6.12 virtual machine (`tests/vm_test.py`) | trial, undo, crash and panic recovery, backups, id handling, layers, combinations, macros, media keys, window keys, launcher, live view, lights, mouse switch, replug, your Scroll Lock media layer (also on a second keyboard), the lighting tools |
 | Real helper and app against pretend devices (`tests/`) | every page except how it looks on Hyprland, the agent, the dialogs |
 | Installer in a scratch home with a stand-in for `systemctl` | install, launch through a virtualenv, remove |
-| **Not tested** | **your actual keyboard**, its Fn and extra keys and its lighting, Hyprland itself, Arch, Python 3.14, the service under a real systemd |
+| **Not tested** | **your actual keyboard**, its Fn and extra keys, **any lighting write**, Hyprland itself, Arch, Python 3.14, the service under a real systemd |
 
 The emulated keyboard uses the descriptor of another `258a:002a` board. It produces the same
-five event devices, with the same names, as yours.
+five event devices, with the same names, as yours. It accepts any lighting report, so it shows
+that the tool keeps its own rules, not that your keyboard is safe with it. The media layer was
+tested with a reconstruction of your `default.conf`, not the file itself.
 
 [docs/TEST_PLAN.md](docs/TEST_PLAN.md) has the steps for the rest.
 

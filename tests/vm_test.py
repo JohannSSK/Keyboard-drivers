@@ -10,6 +10,7 @@ USB id (Redragon K617), so it says nothing about the lighting of yours.
 """
 import glob
 import os
+import pty
 import struct
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 if os.environ.get("KEYBOARD_CONTROL_VM") != "1" or os.getuid():
     sys.exit(__doc__)
@@ -35,18 +37,18 @@ EXTRA = bytes.fromhex(
     "16008026ff7f093009317510950281061581257f0938750895018106050c0a380295018106c0c00600"
     "ff0901a101850c150026ff0009007508968007b102c0")
 USAGE = {**{chr(97 + i): 4 + i for i in range(26)}, "enter": 0x28, "esc": 0x29, "backspace": 0x2a,
-         "capslock": 0x39, "f13": 0x68, "f14": 0x69}
+         "capslock": 0x39, "scrolllock": 0x47, "f1": 0x3a, "f4": 0x3d, "f7": 0x40, "f13": 0x68, "f14": 0x69}
 
 
 class Uhid:
     """One USB interface of the keyboard."""
 
-    def __init__(self, name, descriptor, features=None):
+    def __init__(self, name, descriptor, features=None, product=(0x258A, 0x002A)):
         self.features = features or {}
         self.outputs, self.sets = [], []
         self.fd = os.open("/dev/uhid", os.O_RDWR)
         self.write(11, struct.pack("<128s64s64sHHIIII4096s", name.encode(), b"", b"",
-                                   len(descriptor), 3, 0x258A, 0x002A, 0x5031, 0, descriptor))
+                                   len(descriptor), 3, *product, 0x5031, 0, descriptor))
         threading.Thread(target=self.serve, daemon=True).start()
 
     def write(self, kind, body):
@@ -124,6 +126,16 @@ class Board:
     def close(self):
         self.main.close()
         self.extra.close()
+
+
+class OtherBoard(Board):
+    """A second, unrelated keyboard."""
+
+    def __init__(self):
+        self.held = set()
+        self.main = Uhid("Other Keyboard", BOOT, product=(0x1234, 0x5678))
+        self.extra = Mock()
+        time.sleep(.5)
 
 
 class Listener:
@@ -410,22 +422,100 @@ def main():
                            "reset"], capture_output=True, text=True)
     check("reset from a terminal", (done.returncode, (etc / controld.OWN).exists()), (0, False))
 
-    # the lighting probe, against the emulated board
-    probe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/probe_feature.py")
-    if os.path.exists(probe):
-        log = "/run/probe.txt"
-        done = subprocess.run([sys.executable, probe, "--log", log], capture_output=True, text=True)
-        check("the probe reads", (done.returncode, board.extra.sets), (0, []))
-        before = bytes(board.extra.features[10])
-        done = subprocess.run([sys.executable, probe, "--write", "--log", log], text=True,
-                              capture_output=True, input="yes\n" + "n\n" * 20)
-        if done.returncode:
-            print(done.stdout, done.stderr)
-        check("the write probe restores", (done.returncode, bytes(board.extra.features[10])),
-              (0, before))
-        print("reports sent:", *(s[:6].hex(" ") for s in board.extra.sets), sep="\n  ")
-        check("only report 10 was written", {s[0] for s in board.extra.sets}, {10})
-        print(Path(log).read_text())
+    # the user's own file: Scroll Lock tapped switches the media keys on F1-F12
+    own = Path(__file__).with_name("data") / "scrolllock-media.conf"
+    (etc / "default.conf").write_bytes(own.read_bytes())
+    subprocess.run([str(tools / "systemctl"), "restart"])
+    other = OtherBoard()
+    virtual()
+    time.sleep(.5)
+
+    def media_layer(keyboard):
+        listener.refresh()
+        listener.typed()
+        keyboard.tap("f4"), keyboard.tap("scrolllock")
+        keyboard.tap("f4"), keyboard.tap("f7"), keyboard.tap("scrolllock"), keyboard.tap("f4")
+        keyboard.key("scrolllock", True)
+        time.sleep(.4)                    # held for more than its 200 ms
+        keyboard.tap("f1"), keyboard.tap("a")
+        keyboard.key("scrolllock", False)
+        keyboard.tap("f1")
+        return presses(listener.typed())
+
+    expected = "f4 mute playpause f4 f1 a f1"
+    check("the media layer, before the app does anything", media_layer(board), expected)
+    check("and on another keyboard", media_layer(other), expected)
+    mixed = {**config.empty(), "layers": {"main": {"f13": "toggle(media)", "b": "x"}}}
+    text = config.generate("mixed", mixed, ask("status")["files"])
+    ask("apply", text=text, trial=60)
+    virtual()
+    check("the media layer, with a profile in use", media_layer(board), expected)
+    check("another keyboard keeps the user's own file", media_layer(other), expected)
+    board.tap("b"), other.tap("b")
+    check("and does not get the profile", presses(listener.typed()), "x b")
+    board.tap("f13"), board.tap("f4"), board.tap("f13"), board.tap("f4")
+    check("a profile can use the user's own layer", presses(listener.typed()), "mute f4")
+    check("the user's file is the same, byte for byte", (etc / "default.conf").read_bytes(),
+          own.read_bytes())
+    ask("keep")
+    ask("reset")
+    time.sleep(.5)
+    virtual()
+    check("the media layer, after a reset", media_layer(board), expected)
+    check("the user's file is still the same", (etc / "default.conf").read_bytes(),
+          own.read_bytes())
+    other.main.close()
+
+    # lighting, against the emulated board
+    folder = Path(__file__).resolve().parent.parent / "tools"
+    done = subprocess.run([sys.executable, folder / "probe_feature.py", "--log", "/run/probe.txt"],
+                          capture_output=True, text=True)
+    check("the probe reads", done.returncode, 0)
+    lighting = board.extra.features
+    check("the app reads the lighting", ask("lighting")["report"], bytes(lighting[10]).hex(" "))
+
+    def tool(*args, answers=(), store="/run/lighting"):
+        """Run the tool on a terminal, answering each question it asks."""
+        pid, fd = pty.fork()
+        if not pid:
+            os.execv(sys.executable, [sys.executable, str(folder / "set_lighting.py"), *args,
+                                      "--store", store])
+        said, answers = "", list(answers)
+        while True:
+            try:
+                said += os.read(fd, 4096).decode()
+            except OSError:
+                break
+            if answers and answers[0][0] in said:
+                os.write(fd, answers.pop(0)[1].encode() + b"\n")
+        os.close(fd)
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), said
+
+    risk = "--i-accept-the-risk"
+    go, fine = ("Type WRITE", "WRITE"), ("seconds, or", "y")
+    first = bytes(lighting[10])
+    second = bytes([10, 9, 7, 0, 2]) + bytes(37)
+    check("recording", tool("record", "one")[0], 0)
+    check("no write before two states are known", tool("test", risk, answers=[go, fine])[0], 1)
+    lighting[10] = bytearray(second)                       # as if changed with the Fn keys
+    check("recording another", tool("record", "two")[0], 0)
+    check("no apply before the test", tool("apply", "one", risk, answers=[go, fine])[0], 1)
+    done = subprocess.run([sys.executable, folder / "set_lighting.py", "test", risk], text=True,
+                          stdin=subprocess.DEVNULL, capture_output=True)
+    check("no write without a terminal", done.returncode, 2)
+    check("nothing was written so far", board.extra.sets, [])
+    code, said = tool("test", risk, answers=[go, fine])
+    print(said)
+    check("the test sends what is there already", (code, board.extra.sets), (0, [second]))
+    check("a recorded state", (tool("apply", "one", risk, answers=[go, fine])[0],
+                               bytes(lighting[10])), (0, first))
+    check("restore", (tool("restore", risk, answers=[go, fine])[0], bytes(lighting[10])),
+          (0, second))
+    code, said = tool("apply", "one", risk, answers=[go])  # nobody confirms
+    print(said)
+    check("undone after 20 seconds without an answer", (code, bytes(lighting[10])), (1, second))
+    check("only whole recorded states were sent, all as report 10", board.extra.sets,
+          [second, first, second, first, second])
     helper.terminate()
     helper.wait()
     print(f"ALL {count} CHECKS PASSED")

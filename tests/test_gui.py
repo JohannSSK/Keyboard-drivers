@@ -2,6 +2,7 @@ import os
 import tempfile
 import time
 import unittest
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from common import DEFAULT, Running, World                # noqa: E402
@@ -9,7 +10,7 @@ from common import DEFAULT, Running, World                # noqa: E402
 try:
     from PySide6.QtCore import QEvent, Qt
     from PySide6.QtGui import QKeyEvent
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QLabel
 except ImportError as error:
     raise unittest.SkipTest(f"PySide6 does not load: {error}") from error
 from keyboard_control import config, pages                # noqa: E402
@@ -87,6 +88,48 @@ class WithHelper(GuiTest):
         self.window.reset.click()
         self.until(lambda: self.file(OWN) is None)
         self.assertEqual(self.file("default.conf"), DEFAULT)
+
+    def test_own_layers_and_replaced_keys(self):
+        own = Path(__file__).parent / "data/scrolllock-media.conf"
+        (self.world.etc / "default.conf").write_text(own.read_text())
+        self.core.client.look()
+        self.until(lambda: "media" in config.carried_layers(self.core.profile,
+                                                            self.core.status["files"]))
+        dialog = MappingDialog(self.core, "main", "f13", "toggle(media)")
+        self.assertEqual(dialog.to.currentText(), "media")
+        dialog.accept()
+        self.window.keys.store(*dialog.mapping)
+        texts = lambda: " ".join(w.text() for w in pages.ReviewDialog(  # noqa: E731
+            self.core).findChildren(QLabel))
+        self.assertNotIn("is replaced", texts())
+        self.window.keys.store("main", "scrolllock", "esc")
+        self.assertIn("is replaced while this profile is in use: Scroll Lock.", texts())
+
+        page = self.window.keys
+        page.carry.click()                # F13 needs the media layer of that file
+        self.assertTrue(page.carry.isChecked() and self.core.profile["carry_over"])
+        self.core.edit(lambda p: p["layers"].setdefault("nav", {}))
+        page.store("main", "f14", "layer(nav)")
+        self.assertFalse(self.core.edit(lambda p: p["layers"].pop("nav")))
+        page.table.selectRow(0)
+        self.core.status_changed.emit()
+        self.assertTrue(page.edit.isEnabled())    # the selection survives a status update
+
+        (self.world.etc / "default.conf").write_text("[ids]\n*\n[main]\n")
+        self.core.client.look()
+        self.until(lambda: not config.carried_layers(self.core.profile, self.core.status["files"]))
+        self.assertTrue(self.core.edit(lambda p: p["layers"]["main"].pop("scrolllock")))
+
+    def test_lighting_page(self):
+        page = next(w for w in self.window.findChildren(pages.LightingPage))
+        page.show_report({"ok": True, "report": "0a 09 07 00 02" + " 00" * 37})
+        self.assertEqual([page.values[n].text() for n in list(page.values)[:4]],
+                         ["9", "7", "0", "2 of 5"])
+        said = []
+        self.core.message.connect(said.append)
+        self.until(page.read.isEnabled)
+        page.read.click()                 # the pretend keyboard has no such reports
+        self.until(lambda: any("not asked" in text for text in said))
 
     def test_trial_runs_out(self):
         self.core.apply(20)

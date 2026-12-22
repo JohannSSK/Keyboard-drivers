@@ -168,12 +168,14 @@ def split_layer(header):
     return header.partition(":")[0]
 
 
-def validate(profile):
-    """Refuse anything that could break out of its line in the generated file."""
+def validate(profile, carried=None):
+    """Refuse anything that could break out of its line in the generated file.
+    `carried` are the layers of the user's own file. Without it, a layer that is
+    missing here is let through: it may be in that file."""
     layers = profile["layers"]
     if "main" not in layers:
         raise ValueError("The profile has no main layer.")
-    known = {split_layer(h) for h in layers} | set(BUILTIN)
+    known = {split_layer(h) for h in layers} | set(BUILTIN) | set(carried or ())
     if len(known) > 28:
         raise ValueError("keyd allows about 30 layers.")
     for header, mapping in layers.items():
@@ -181,8 +183,10 @@ def validate(profile):
         if not re.fullmatch(r"([CMASG](-[CMASG])*)?", mods):
             raise ValueError(f"Bad layer {header!r}.")
         for part in name.split("+"):
-            if not LAYER.fullmatch(part) or ("+" in name and part not in known):
+            if not LAYER.fullmatch(part):
                 raise ValueError(f"Bad layer name {header!r}: use small letters, digits and _.")
+            if carried is not None and "+" in name and part not in known:
+                raise ValueError(f"The layer {header!r} needs {part!r}, which does not exist.")
         for key, action in mapping.items():
             for part in key.split("+"):
                 if part not in keys.NAME_TO_CODE:
@@ -193,7 +197,7 @@ def validate(profile):
             if re.search(r"command\s*\(", action):
                 raise ValueError("keyd runs command() as root. Use \"Open a program\" instead.")
             for used in re.findall(r"\b(?:layer|oneshot|toggle|overload|lettermod)\((\w+)", text):
-                if used not in known:
+                if carried is not None and used not in known:
                     raise ValueError(f"{describe_key(name, key)} uses the layer {used!r}, "
                                      "which does not exist.")
     for name, macro in profile["macros"].items():
@@ -215,6 +219,44 @@ def without_ids(text):
         if not inside:
             out.append(line)
     return "\n".join(out).strip("\n")
+
+
+def own_keys(text):
+    """{layer: {key names}} of a keyd file, to see what a profile would replace.
+    Lines we do not understand are skipped; keyd itself judges the file."""
+    found, layer = {}, None
+    for line in without_ids(text).splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]") and len(line) > 2:
+            layer = split_layer(line[1:-1])
+            if layer not in ("global", "aliases"):
+                found.setdefault(layer, set())
+        elif line and not line.startswith(("#", "include ")) and layer in found:
+            # keyd splits at the first '=' that is not the first character
+            found[layer].add(_plain(line[:line.find("=", 1)] if "=" in line[1:] else line))
+    return found
+
+
+def _plain(key):
+    """One spelling per key, so 'escape' and 'esc' are the same."""
+    parts = key.strip().split("+") if len(key.strip()) > 1 else [key.strip()]
+    return "+".join(sorted(keys.SAFE.get(keys.NAME_TO_CODE.get(p), p) for p in parts))
+
+
+def carried_layers(profile, files):
+    """Layers the profile can use because the user's own file has them."""
+    source = governing(files) if profile["carry_over"] else None
+    return set(own_keys(source["text"])) - {"main"} if source else set()
+
+
+def replaced(profile, files):
+    """Keys the user's own file maps and this profile maps differently, in words."""
+    source = governing(files) if profile["carry_over"] else None
+    theirs = own_keys(source["text"]) if source else {}
+    return [describe_key(split_layer(h), key) + ("" if split_layer(h) == "main" else
+                                                 f" on layer {split_layer(h)}")
+            for h, mapping in profile["layers"].items() for key in mapping
+            if _plain(key) in theirs.get(split_layer(h), ())]
 
 
 def governing(files):
@@ -244,7 +286,7 @@ def generate(name, profile, files=(), linked=()):
     rules use: layers only they have must exist before keyd can fill them."""
     if not NAME.fullmatch(name):
         raise ValueError("Bad profile name.")
-    validate(profile)
+    validate(profile, carried_layers(profile, files))
     source = governing(files) if profile["carry_over"] else None
     out = [HEADER + ". Edit it there: changes made here are lost.", f"# profile: {name}"]
     if source:
@@ -262,7 +304,8 @@ def generate(name, profile, files=(), linked=()):
             code = "+".join(keys.SAFE[keys.NAME_TO_CODE[k]] for k in key.split("+"))
             out.append(f"{code} = {expand(action, profile['macros'])}")
         out.append("")
-    present = {split_layer(h) for h in profile["layers"]} | set(BUILTIN)
+    present = {split_layer(h) for h in profile["layers"]} | set(BUILTIN) | \
+        carried_layers(profile, files)
     for other in linked:
         for header in _sections(other["layers"]):
             if split_layer(header) not in present:

@@ -288,6 +288,10 @@ class ReviewDialog(QDialog):
             notes.append(f"{', '.join(claimed)} also names this keyboard, and keyd uses only one "
                          "file per keyboard. That one id line will be commented out; Reset puts "
                          "it back.")
+        replaced = config.replaced(core.profile, core.status["files"])
+        if replaced:
+            notes.append("Your own mapping of these keys is replaced while this profile is in use: "
+                         + ", ".join(replaced) + ".")
         if not core.status["keyd"]["active"]:
             notes.append("keyd is stopped and will be started. It then takes over the keyboard.")
         for note in notes:
@@ -332,7 +336,7 @@ class KeysPage(Page):
         layout.addLayout(row(self.profiles, button("New…", self.new), button("Copy…", self.copy),
                              button("Delete", self.remove)))
         self.carry = QCheckBox()
-        self.carry.toggled.connect(lambda on: core.edit(lambda p: p.update(carry_over=on)))
+        self.carry.toggled.connect(self.set_carry)
         layout.addWidget(self.carry)
 
         layout = self.card("Keys", 1)
@@ -357,6 +361,7 @@ class KeysPage(Page):
         self.try_it = button("Review and try…", self.review)
         layout.addLayout(row(self.try_it, button("Timing…", self.timing)))
         core.profile_changed.connect(self.show_profile)
+        core.status_changed.connect(self.show_hint)
         core.status_changed.connect(self.show_state)
         self.show_profile()
 
@@ -407,15 +412,21 @@ class KeysPage(Page):
                 for header in [here, *shown] for key, action in layers[header].items()]
 
     def show_rows(self):
-        rows = self.rows()
-        fill(self.table, rows)
+        fill(self.table, self.rows())
+        self.show_hint()
+        self.show_choice()
+
+    def show_hint(self):
         here = self.layer.currentData()
+        if here is None:
+            return
         self.hint.setText(
-            ("Keys not listed here work as usual." if rows else
+            ("Keys not listed here work as usual." if self.table.rowCount() else
              "No changes yet. Add a key to begin.") if here == "main" else
+            "Added to the layer of the same name in your own keyd file." if config.split_layer(here)
+            in config.carried_layers(self.core.profile, self.core.status["files"]) else
             "These apply while the layer is on. Give a key on another layer the action "
             "“Switch to a layer” to reach it.")
-        self.show_choice()
 
     def show_choice(self):
         some = selected(self.table) is not None
@@ -423,6 +434,10 @@ class KeysPage(Page):
         self.drop.setEnabled(some)
 
     # -- editing
+    def set_carry(self, on):
+        if not self.core.edit(lambda p: p.update(carry_over=on)):
+            self.show_profile()               # refused: show what is still true
+
     def store(self, layer, key, action, instead_of=None):
         def change(profile):
             layers = profile["layers"]
@@ -804,25 +819,50 @@ class LightingPage(Page):
     def __init__(self, core):
         super().__init__(core)
         root = config.Path(__file__).resolve().parents[2]
-        layout = self.card("Lighting is not supported yet")
-        for text in (
-                "Your keyboard's lighting protocol has not been confirmed. Other keyboards with the "
-                "same USB id use a small report (number 10) for effect, speed and brightness. The "
-                "command below reads that report and changes nothing:",):
-            layout.addWidget(label(text, wrap=True))
-        self.command = QLineEdit(f"sudo python3 {root}/tools/probe_feature.py")
+        layout = self.card("Lighting (experimental, reading only)")
+        layout.addWidget(label(
+            "Your keyboard answers the same small lighting report as other keyboards with this USB "
+            "id. This shows what it says. It is read only when you press the button, and this app "
+            "cannot change the lighting: use the keyboard's own Fn keys for that.", wrap=True))
+        self.values = {}
+        form = QFormLayout()
+        for name in ("Effect number", "Key map or constant", "Speed", "Brightness", "Raw"):
+            self.values[name] = label("not read yet", wrap=True)
+            form.addRow(name, self.values[name])
+        layout.addLayout(form)
+        self.read = button("Read now", lambda: core.client.ask("lighting", self.show_report))
+        layout.addLayout(row(self.read))
+        layout.addWidget(label(
+            "The names are how known boards use these bytes; they are not confirmed for yours.",
+            "muted", wrap=True))
+
+        layout = self.card("Changing it")
+        layout.addWidget(label(
+            "A separate command-line tool can put back a lighting state that your keyboard was in "
+            "before. It is experimental, and its first real write is still a risk: wrong reports "
+            "have permanently broken other keyboards with this chip. Read this first:",
+            "warning", wrap=True))
+        self.command = QLineEdit(f"python3 {root}/tools/set_lighting.py --help")
         self.command.setReadOnly(True)
         layout.addWidget(self.command)
         layout.addLayout(row(button("Copy", lambda: QGuiApplication.clipboard().setText(
             self.command.text()))))
-        layout.addWidget(label(
-            "Send the log it writes, and controls can be built on facts. Do not install lighting "
-            "programs made for other keyboards: some have permanently broken boards with this chip.",
-            "warning", wrap=True))
+        layout.addWidget(label("Do not use OpenRGB or tools made for other keyboards on this one.",
+                               "warning", wrap=True))
         layout = self.card("Macros and profiles inside the keyboard")
         layout.addWidget(label("Not supported: no safe way to store them is known for this keyboard. "
                                "Everything on the other pages is done by the computer.", wrap=True))
         self.outer.addStretch()
+        core.status_changed.connect(lambda: self.read.setEnabled(core.can_watch()))
+        self.read.setEnabled(False)
+
+    def show_report(self, reply):
+        if not reply["ok"]:
+            return self.core.message.emit(reply["error"])
+        data = bytes.fromhex(reply["report"])
+        for name, value in zip(self.values, (*data[1:4], f"{data[4]} of 5" if data[4] <= 5 else
+                                             f"{data[4]} (unexpected)", data.hex(" "))):
+            self.values[name].setText(str(value))
 
 
 # -- recovery ----------------------------------------------------------------------

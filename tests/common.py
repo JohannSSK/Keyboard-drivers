@@ -26,7 +26,7 @@ DEFAULT = "# mine\n[ids]\n\n*\n\n[main]\n\ncapslock = overload(control, esc)\nf1
 KEYD = """#!/bin/sh
 echo "$@" >> {dir}/calls
 case "$1" in
---version) echo "keyd v2.6.0 (test)";;
+--version) echo "keyd v2.6.0 ()";;
 --help) echo "    check [<config file>...]";;
 check) if [ -n "{real}" ]; then exec "{real}" "$@"; fi
        if grep -q "BROKEN" "$2"; then echo "bad line"; exit 1; fi;;

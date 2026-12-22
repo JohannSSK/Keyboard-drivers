@@ -233,8 +233,10 @@ class MappingDialog(QDialog):
         self.way = QComboBox()
         self.way.addItems([text for text, _ in self.LAYER_WAYS])
         self.to = QComboBox()
-        self.to.addItems([config.split_layer(h) for h in profile["layers"]
-                          if h != "main" and "+" not in h] + list(config.BUILTIN))
+        mine = [config.split_layer(h) for h in profile["layers"] if h != "main" and "+" not in h]
+        carried = config.carried_layers(profile, core.status["files"])
+        self.to.addItems(mine + sorted(n for n in carried - set(mine) - set(config.BUILTIN)
+                                       if "+" not in n) + list(config.BUILTIN))
         self.tap = KeyChoice(core)
         lay.addRow("How", self.way)
         lay.addRow("Layer", self.to)
@@ -338,7 +340,8 @@ class MappingDialog(QDialog):
             trial = {**self.core.profile, "layers": {
                 **self.core.profile["layers"],
                 layer: {**self.core.profile["layers"].get(layer, {}), key: action}}}
-            config.validate(trial)
+            config.validate(trial, config.carried_layers(trial, self.core.status["files"])
+                            if self.core.known else None)
         except ValueError as error:
             return self.problem.setText(str(error))
         self.mapping = (layer, key, action)

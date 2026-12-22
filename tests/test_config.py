@@ -108,6 +108,36 @@ class ConfigTest(unittest.TestCase):
         self.assertIs(config.governing([wild, held]), held)
         self.assertEqual(controld.release_ids(held["text"]), mine["text"])
 
+    def test_scroll_lock_media_layer(self):
+        """The user's own file: hold or tap Scroll Lock, and media keys on F1-F12."""
+        path = os.path.join(os.path.dirname(__file__), "data/scrolllock-media.conf")
+        with open(path) as f:
+            own = file(f.read())
+        self.assertEqual(own["match"], "wildcard")
+        text = config.generate("x", profile({"f13": "C-t"}), [own])
+        self.check(text)
+        body = own["text"][own["text"].index("[main]"):].strip()
+        self.assertIn(body, text)                     # word for word
+        self.assertEqual(config.replaced(profile({"f13": "C-t"}), [own]), [])
+
+        more = profile({"f13": "toggle(media)", "scrolllock": "esc"})
+        more["layers"]["media"] = {"escape": "toggle(media)", "f4": "micmute"}
+        self.check(config.generate("x", more, [own]))
+        self.assertEqual(config.replaced(more, [own]), ["Scroll Lock", "F4 on layer media"])
+        config.save("more", more)                     # saved without seeing the other file
+        self.assertEqual(config.load("more"), more)
+        with self.assertRaisesRegex(ValueError, "'media', which does not exist"):
+            config.generate("x", profile({"f13": "toggle(media)"}, carry_over=False), [own])
+        web = {**config.empty(), "layers": {"main": {}, "media": {"a": "b"}}}
+        self.assertNotIn("window rule", config.generate("x", profile(), [own], [web]))
+
+    def test_reading_a_foreign_file(self):
+        text = "[ids]\n*\n[main]\n= = a\n#x = y\nj+k = esc\nescape = b\ninclude z\nodd\n" \
+               "[nav:C]\na = b\n[global]\nx = 1\n[]\n"
+        self.assertEqual(config.own_keys(text), {"main": {"equal", "j+k", "esc", "odd"},
+                                                 "nav": {"a"}})
+        self.assertEqual(config.replaced(profile({"k+j": "x"}), [file(text)]), ["K + J"])
+
     def test_window_rules(self):
         browser = profile({"f13": "C-t", ".": "a"})
         browser["layers"]["web"] = {"h": "left"}

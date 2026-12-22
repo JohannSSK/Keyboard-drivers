@@ -104,12 +104,22 @@ class Core(QObject):
         profile = copy.deepcopy(self.profile)
         try:
             change(profile)
+            if self.known and self.sound(self.profile):
+                # an edit must not break it, but one that is broken can be mended step by step
+                config.validate(profile, config.carried_layers(profile, self.status["files"]))
             config.save(self.name, profile)
         except (OSError, ValueError) as error:
             self.message.emit(str(error))
             return False
         self.profile = profile
         self.profile_changed.emit()
+        return True
+
+    def sound(self, profile):
+        try:
+            config.validate(profile, config.carried_layers(profile, self.status["files"]))
+        except ValueError:
+            return False
         return True
 
     def text(self):
